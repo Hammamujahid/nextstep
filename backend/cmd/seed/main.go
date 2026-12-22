@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"backend/internal/config"
 	"backend/internal/database"
@@ -169,21 +170,6 @@ func main() {
 	defer pool.Close()
 	ctx := context.Background()
 
-	// idempotency sederhana: kalau workspace seed pertama sudah ada, anggap selesai
-	var exists int
-	if err := pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM workspaces w
-		 JOIN workspace_members m ON m.workspace_id = w.id
-		 JOIN users u ON u.id = m.user_id
-		 WHERE w.name = 'Karier Tila' AND u.email = 'tila@nextstep.test'`,
-	).Scan(&exists); err != nil {
-		log.Fatal("seed check error:", err)
-	}
-	if exists > 0 {
-		fmt.Println("seed sudah ada, lewati (tidak ada yang diubah)")
-		return
-	}
-
 	hash, err := bcrypt.GenerateFromPassword([]byte(seedPassword), bcrypt.DefaultCost)
 	if err != nil {
 		log.Fatal("hash error:", err)
@@ -203,22 +189,21 @@ func main() {
 	wsRepo := repository.NewWorkspaceRepository(pool)
 	firstWS := make(map[string]int)
 	firstWSName := make(map[string]string)
+	var wsIDs []int
 	for _, w := range workspaces {
 		ownerID := userIDs[w.OwnerEmail]
-		desc := w.Description
-		ws := &model.Workspace{Name: w.Name, Description: &desc}
-		// pakai alur yang sama seperti aplikasi (admin + active_workspace)
-		if err := wsRepo.CreateWithAdminMember(ctx, ws, ownerID); err != nil {
-			log.Fatal("seed workspace error:", err)
-		}
-		if _, ok := firstWS[w.OwnerEmail]; !ok {
-			firstWS[w.OwnerEmail] = ws.ID
-			firstWSName[w.OwnerEmail] = w.Name
-		}
-		for _, m := range w.Members {
-			if err := insertMemberTx(ctx, pool, ws.ID, userIDs[m.Email], m.Role, m.Perms); err != nil {
-				log.Fatal("seed member error:", err)
+		wsID, isNew := ensureWorkspace(ctx, pool, wsRepo, ownerID, w.Name, w.Description)
+		if isNew {
+			for _, m := range w.Members {
+				if err := insertMemberTx(ctx, pool, wsID, userIDs[m.Email], m.Role, m.Perms); err != nil {
+					log.Fatal("seed member error:", err)
+				}
 			}
+		}
+		wsIDs = append(wsIDs, wsID)
+		if _, ok := firstWS[w.OwnerEmail]; !ok {
+			firstWS[w.OwnerEmail] = wsID
+			firstWSName[w.OwnerEmail] = w.Name
 		}
 	}
 
@@ -232,11 +217,14 @@ func main() {
 		}
 	}
 
-	fmt.Println("seed selesai: 5 akun × 3 workspace (15 workspace + relasi silang)")
+	fmt.Println("seed selesai: 5 akun × 3 workspace + konten (goals, projects, tasks, lamaran)")
 	fmt.Println("login pakai password: password123")
 	for _, u := range users {
 		fmt.Printf("  - %-22s %-8s (workspace aktif: %s)\n", u.Email, userNames[u.Email], firstWSName[u.Email])
 	}
+
+	seeded := seedContent(ctx, pool, wsIDs)
+	fmt.Printf("konten: %d goals, %d projects, %d tasks, %d lamaran\n", seeded[0], seeded[1], seeded[2], seeded[3])
 }
 
 // ensureUser pakai ulang akun bila email sudah ada (password di-reset agar
@@ -272,6 +260,7 @@ func ensureUser(ctx context.Context, pool *pgxpool.Pool, username, email, hash s
 }
 
 // insertMemberTx meniru AcceptInvitationTx: baris member + 4 baris permission.
+
 func insertMemberTx(ctx context.Context, pool *pgxpool.Pool, workspaceID, userID int, role string, perms permSet) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -300,4 +289,223 @@ func insertMemberTx(ctx context.Context, pool *pgxpool.Pool, workspaceID, userID
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// ensureWorkspace pakai workspace lama bila owner sudah punya nama yang sama,
+// atau buat baru lewat alur aplikasi. Return (id, isNew).
+func ensureWorkspace(ctx context.Context, pool *pgxpool.Pool, wsRepo *repository.WorkspaceRepository, ownerID int, name, desc string) (int, bool) {
+	var id int
+	err := pool.QueryRow(ctx,
+		`SELECT w.id FROM workspaces w
+		 JOIN workspace_members m ON m.workspace_id = w.id
+		 WHERE w.name = $1 AND m.user_id = $2 AND m.member_role = 'admin'`,
+		name, ownerID,
+	).Scan(&id)
+	if err == nil {
+		return id, false
+	}
+	d := desc
+	ws := &model.Workspace{Name: name, Description: &d}
+	if err := wsRepo.CreateWithAdminMember(ctx, ws, ownerID); err != nil {
+		log.Fatal("seed workspace error:", err)
+	}
+	return ws.ID, true
+}
+
+// ---- seed konten (goals, projects, tasks, lamaran) ----
+
+type seedGoal struct{ Title, Desc string }
+type seedProject struct{ Name, Desc string }
+type seedTask struct {
+	Title    string
+	Priority string
+	Estimate int
+}
+type seedApp struct{ Title, Company, URL string }
+
+var goalPool = []seedGoal{
+	{"Become a Fullstack Developer", "Kuasai frontend dan backend sampai siap kerja"},
+	{"Ship Portfolio v2", "Rilis ulang portofolio dengan 3 studi kasus"},
+	{"Land a Remote Job", "Dapatkan tawaran kerja remote pertama"},
+	{"Master System Design", "Paham desain sistem untuk interview"},
+	{"Build in Public", "Konsisten berbagi progres tiap pekan"},
+	{"Finish Online Course", "Tamatkan kursus beserta sertifikatnya"},
+}
+
+var goalStatuses = []string{"in_progress", "not_started", "completed"}
+
+var projectPool = []seedProject{
+	{"Portfolio Website", "Situs portofolio pribadi"},
+	{"DevFolio API", "REST API untuk data portofolio"},
+	{"Dashboard Clone", "Latihan slicing dashboard analytics"},
+	{"Open Source PR", "Kontribusi pertama ke open source"},
+	{"Capstone App", "Aplikasi tugas akhir bootcamp"},
+	{"Blog Tech", "Blog plus 4 artikel teknis"},
+}
+
+var projectStatuses = []string{"in_progress", "not_started", "completed", "archived"}
+
+var taskPool = []seedTask{
+	{"Apply to 3 frontend roles", "high", 45},
+	{"Finish portfolio hero section", "high", 120},
+	{"Update CV with latest project", "medium", 60},
+	{"Mock interview with peer", "medium", 90},
+	{"Fix responsive navbar bug", "high", 60},
+	{"Write API documentation", "low", 45},
+	{"Review pull request", "medium", 30},
+	{"Learn Docker basics", "low", 120},
+	{"Optimize slow SQL query", "medium", 60},
+	{"Prepare interview stories", "medium", 45},
+}
+
+var taskStatuses = []string{"completed", "in_progress", "not_started", "not_started", "in_progress"}
+
+var appPool = []seedApp{
+	{"Frontend Developer", "Stripe", "https://stripe.com/jobs"},
+	{"Backend Engineer", "Tokopedia", "https://tokopedia.com/careers"},
+	{"Fullstack Developer", "Gojek", "https://gojek.com/careers"},
+	{"Software Engineer", "Traveloka", "https://traveloka.com/careers"},
+	{"Junior Web Developer", "Bukalapak", "https://bukalapak.com/careers"},
+	{"React Developer", "Ruangguru", "https://ruangguru.com/careers"},
+}
+
+var appStatuses = []string{"wishlist", "applied", "interviewing", "under_review", "offered", "rejected"}
+
+// assignableUserIDs meniru ListAssignableMembers: admin selalu boleh,
+// member hanya bila permission-nya bukan none (tanpa baris = viewer).
+func assignableUserIDs(ctx context.Context, pool *pgxpool.Pool, workspaceID int, resource string) []int {
+	rows, err := pool.Query(ctx,
+		`SELECT m.user_id FROM workspace_members m
+		 LEFT JOIN workspace_member_permissions p
+		   ON p.workspace_member_id = m.id AND p.resource_type = $2
+		 WHERE m.workspace_id = $1
+		   AND (m.member_role = 'admin' OR COALESCE(p.permission, 'viewer') != 'none')
+		 ORDER BY m.id`,
+		workspaceID, resource,
+	)
+	if err != nil {
+		log.Fatal("seed assignable error:", err)
+	}
+	defer rows.Close()
+	var ids []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			log.Fatal("seed assignable scan error:", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func strptr(s string) *string { return &s }
+
+// seedContent mengisi tiap workspace: 2 goals, 2 projects, 5 tasks
+// (tertaut ke goal/project), 3 lamaran. Workspace yang sudah berisi
+// task dilewati agar idempotent. Return jumlah per jenis.
+func seedContent(ctx context.Context, pool *pgxpool.Pool, wsIDs []int) [4]int {
+	var counts [4]int
+	now := time.Now()
+	dueOffsets := []int{0, 3, -999, -1, 7} // -999 = tanpa due date
+	for i, wsID := range wsIDs {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM tasks WHERE workspace_id = $1`, wsID).Scan(&n); err != nil {
+			log.Fatal("seed content check error:", err)
+		}
+		if n > 0 {
+			continue
+		}
+
+		goalIDs := make([]int, 0, 2)
+		goalAss := assignableUserIDs(ctx, pool, wsID, "goal")
+		for g := 0; g < 2; g++ {
+			gp := goalPool[(i*2+g)%len(goalPool)]
+			var gid int
+			err := pool.QueryRow(ctx,
+				`INSERT INTO goals (workspace_id, title, description, status, assignee_id)
+				 VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+				wsID, gp.Title, gp.Desc, goalStatuses[(i+g)%len(goalStatuses)], goalAss[(i+g)%len(goalAss)],
+			).Scan(&gid)
+			if err != nil {
+				log.Fatal("seed goal error:", err)
+			}
+			goalIDs = append(goalIDs, gid)
+			counts[0]++
+		}
+
+		projIDs := make([]int, 0, 2)
+		projAss := assignableUserIDs(ctx, pool, wsID, "project")
+		for p := 0; p < 2; p++ {
+			pp := projectPool[(i*2+p)%len(projectPool)]
+			var pid int
+			err := pool.QueryRow(ctx,
+				`INSERT INTO projects (workspace_id, project_name, project_description, status, assignee_id)
+				 VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+				wsID, pp.Name, pp.Desc, projectStatuses[(i+p)%len(projectStatuses)], projAss[(i+p)%len(projAss)],
+			).Scan(&pid)
+			if err != nil {
+				log.Fatal("seed project error:", err)
+			}
+			projIDs = append(projIDs, pid)
+			counts[1]++
+			if _, err := pool.Exec(ctx,
+				`INSERT INTO goal_projects (goal_id, project_id) VALUES ($1, $2)`,
+				goalIDs[p%len(goalIDs)], pid,
+			); err != nil {
+				log.Fatal("seed goal_projects error:", err)
+			}
+		}
+
+		taskAss := assignableUserIDs(ctx, pool, wsID, "task")
+		for t := 0; t < 5; t++ {
+			tp := taskPool[(i*5+t)%len(taskPool)]
+			var due any
+			off := dueOffsets[t%len(dueOffsets)]
+			if off == -999 {
+				due = nil
+			} else {
+				d := now.AddDate(0, 0, off)
+				due = time.Date(d.Year(), d.Month(), d.Day(), 9, 0, 0, 0, d.Location())
+			}
+			var tid int
+			err := pool.QueryRow(ctx,
+				`INSERT INTO tasks (workspace_id, title, description, due_date, project_id, priority, status, estimated_minutes, assignee_id)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+				wsID, tp.Title, strptr("Seed: "+tp.Title), due, projIDs[t%len(projIDs)],
+				tp.Priority, taskStatuses[(i+t)%len(taskStatuses)], tp.Estimate, taskAss[(i+t)%len(taskAss)],
+			).Scan(&tid)
+			if err != nil {
+				log.Fatal("seed task error:", err)
+			}
+			counts[2]++
+			if _, err := pool.Exec(ctx,
+				`INSERT INTO goal_tasks (goal_id, task_id) VALUES ($1, $2)`,
+				goalIDs[t%len(goalIDs)], tid,
+			); err != nil {
+				log.Fatal("seed goal_tasks error:", err)
+			}
+		}
+
+		appAss := assignableUserIDs(ctx, pool, wsID, "job_application")
+		for a := 0; a < 3; a++ {
+			ap := appPool[(i*3+a)%len(appPool)]
+			status := appStatuses[(i+a)%len(appStatuses)]
+			var due any
+			if status == "interviewing" || status == "under_review" {
+				d := now.AddDate(0, 0, 2)
+				due = time.Date(d.Year(), d.Month(), d.Day(), 10, 0, 0, 0, d.Location())
+			} else {
+				due = nil
+			}
+			if _, err := pool.Exec(ctx,
+				`INSERT INTO job_applications (workspace_id, job_title, company_name, status, due_date, job_url, assignee_id)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+				wsID, ap.Title, ap.Company, status, due, strptr(ap.URL), appAss[(i+a)%len(appAss)],
+			); err != nil {
+				log.Fatal("seed application error:", err)
+			}
+			counts[3]++
+		}
+	}
+	return counts
 }

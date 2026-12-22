@@ -1,0 +1,16 @@
+# Artefak build lokal (Windows, ~39MB) — image Linux memakai `go run`, jadi ini murni beban mati
+server.exe
+*.exe
+*.test
+
+# Secret — jangan pernah masuk ke image
+.env
+.env.local
+
+# Sampah umum
+.git
+.vscode/
+.idea/
+*.log
+*.tmp
+.DS_Store
