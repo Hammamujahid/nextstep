@@ -121,6 +121,41 @@ Untuk menjalankan salinan lokal, ikuti langkah di bawah. Detail arsitektur dan a
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
+<!-- DOCKER DEVELOPMENT -->
+## Docker Development
+
+Jalankan seluruh stack (Postgres + migrasi + backend + frontend) sekaligus lewat Docker Compose dari root repo:
+
+```sh
+docker compose up --build
+```
+
+* Akan otomatis:
+  * Start PostgreSQL dengan `DB_NAME` dari `.env` (sekarang `nextstep_prod` sesuai `.env`)
+  * Jalankan migrasi ke database yang sesuai
+  * Build & mulai backend di `:8080`
+  * Build & mulai frontend di `:3000`
+
+**Perintah berguna:**
+
+| Perintah | Deskripsi |
+|---|---|
+| `docker compose up --build` | Start semua service (build ulang jika ada perubahan kode) |
+| `docker compose down` | Hentikan semua service |
+| `docker compose down -v` | Hentikan + hapus volume data (bersihkan database) |
+| `docker compose logs -f backend` | Lihat log backend |
+| `docker compose logs -f frontend` | Lihat log frontend |
+
+**Catatan penting:**
+
+- Konfigurasi di `.env` akan dibaca compose otomatis (termasuk `DB_NAME`, `DB_PASSWORD`, `JWT_SECRET`, dll)
+- Saat Docker jalan, `DB_HOST` di backend menunjuk ke service `db` (bukan `localhost`)
+- Untuk koneksi manual ke PostgreSQL dari host, gunakan password dari `.env: DB_PASSWORD=bismillah`
+- Setelah `docker compose down -v`, perlu `go run ./cmd/seed` ulang atau migrate ke database kosong untuk mengisi data development
+- Jika ingin berhenti sejenak saja, cukup `docker compose down` (data akan tetap tersimpan di volume)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
 <!-- MARKDOWN LINKS & IMAGES -->
 <!-- https://www.markdownguide.org/basic-syntax/#reference-style-links -->
 [Go.dev]: https://img.shields.io/badge/Go-00ADD8?style=for-the-badge&logo=go&logoColor=white
